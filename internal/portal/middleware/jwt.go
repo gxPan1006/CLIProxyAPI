@@ -1,13 +1,22 @@
 package middleware
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
+	"math/big"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/portal"
+	log "github.com/sirupsen/logrus"
 )
 
 // JWTAuth returns middleware that validates portal JWT access tokens.
@@ -53,8 +62,22 @@ func JWTAuth(p *portal.Portal) gin.HandlerFunc {
 		}
 
 		if err != nil {
+			log.Debugf("portal JWT validation failed (mode=%s, supabaseURL=%s): %v", authMode, supabaseURLForJWKS, err)
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
 			return
+		}
+
+		// For Supabase auth, resolve the Supabase UUID to the portal internal ID.
+		// The JWT subject is the Supabase user UUID, but all portal DB queries use
+		// the internal portal UUID. We always store the original Supabase ID separately.
+		if authMode == "supabase" && userID != "" {
+			c.Set("portal_supabase_id", userID)
+			if cached, ok := supabaseIDMap.Load(userID); ok {
+				userID = cached.(string)
+			} else if u, lookupErr := p.GetBySupabaseID(c.Request.Context(), userID); lookupErr == nil && u != nil {
+				supabaseIDMap.Store(userID, u.ID)
+				userID = u.ID
+			}
 		}
 
 		c.Set("portal_user_id", userID)
@@ -72,21 +95,147 @@ type SupabaseClaims struct {
 	UserMetadata  map[string]interface{} `json:"user_metadata"`
 	Role          string                 `json:"role"`
 	AAL           string                 `json:"aal"`
-	AMR           []map[string]string    `json:"amr"`
+	AMR           []map[string]interface{} `json:"amr"`
 	SessionID     string                 `json:"session_id"`
 	IsAnonymous   bool                   `json:"is_anonymous"`
 }
 
+// JWKS cache for Supabase public keys
+var (
+	jwksCache     *JWKSet
+	jwksCacheMu   sync.RWMutex
+	jwksCacheTime time.Time
+	jwksCacheTTL  = 1 * time.Hour
+)
+
+// supabaseIDMap caches Supabase UUID → portal internal UUID to avoid
+// a DB lookup on every authenticated request.
+var supabaseIDMap sync.Map
+
+// JWKSet represents a JSON Web Key Set
+type JWKSet struct {
+	Keys []JWK `json:"keys"`
+}
+
+// JWK represents a JSON Web Key
+type JWK struct {
+	Alg string `json:"alg"`
+	Crv string `json:"crv"`
+	Kid string `json:"kid"`
+	Kty string `json:"kty"`
+	Use string `json:"use"`
+	X   string `json:"x"`
+	Y   string `json:"y"`
+}
+
+// getSupabaseJWKS fetches and caches the JWKS from Supabase
+func getSupabaseJWKS(supabaseURL string) (*JWKSet, error) {
+	jwksCacheMu.RLock()
+	if jwksCache != nil && time.Since(jwksCacheTime) < jwksCacheTTL {
+		defer jwksCacheMu.RUnlock()
+		return jwksCache, nil
+	}
+	jwksCacheMu.RUnlock()
+
+	jwksCacheMu.Lock()
+	defer jwksCacheMu.Unlock()
+
+	// Double-check after acquiring write lock
+	if jwksCache != nil && time.Since(jwksCacheTime) < jwksCacheTTL {
+		return jwksCache, nil
+	}
+
+	// Fetch JWKS from Supabase
+	jwksURL := strings.TrimSuffix(supabaseURL, "/") + "/auth/v1/.well-known/jwks.json"
+	resp, err := http.Get(jwksURL)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch JWKS: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read JWKS response: %w", err)
+	}
+
+	var jwks JWKSet
+	if err := json.Unmarshal(body, &jwks); err != nil {
+		return nil, fmt.Errorf("failed to parse JWKS: %w", err)
+	}
+
+	jwksCache = &jwks
+	jwksCacheTime = time.Now()
+	return jwksCache, nil
+}
+
+// jwkToECDSAPublicKey converts a JWK to an ECDSA public key
+func jwkToECDSAPublicKey(jwk JWK) (*ecdsa.PublicKey, error) {
+	if jwk.Kty != "EC" || jwk.Crv != "P-256" {
+		return nil, fmt.Errorf("unsupported key type: %s/%s", jwk.Kty, jwk.Crv)
+	}
+
+	xBytes, err := base64.RawURLEncoding.DecodeString(jwk.X)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode X: %w", err)
+	}
+
+	yBytes, err := base64.RawURLEncoding.DecodeString(jwk.Y)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode Y: %w", err)
+	}
+
+	return &ecdsa.PublicKey{
+		Curve: elliptic.P256(),
+		X:     new(big.Int).SetBytes(xBytes),
+		Y:     new(big.Int).SetBytes(yBytes),
+	}, nil
+}
+
+// supabaseURL is set when validating - used to fetch JWKS
+var supabaseURLForJWKS string
+
+// SetSupabaseURL sets the Supabase URL for JWKS fetching
+func SetSupabaseURL(url string) {
+	supabaseURLForJWKS = url
+}
+
+// CacheSupabaseIDMapping stores a Supabase UUID → portal internal UUID mapping.
+func CacheSupabaseIDMapping(supabaseID, portalID string) {
+	supabaseIDMap.Store(supabaseID, portalID)
+}
+
 // validateSupabaseJWT validates a Supabase JWT token.
-// Supabase JWTs are signed with the JWT secret from the project settings.
+// Supports both ES256 (new) and HS256 (legacy) signing methods.
 func validateSupabaseJWT(tokenStr string, jwtSecret string) (userID, email string, err error) {
-	// Supabase uses HS256 with the JWT secret
 	token, err := jwt.ParseWithClaims(tokenStr, &SupabaseClaims{}, func(token *jwt.Token) (interface{}, error) {
-		// Validate signing method
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
+		// Check signing method
+		switch token.Method.(type) {
+		case *jwt.SigningMethodECDSA:
+			// ES256 - use JWKS public key
+			if supabaseURLForJWKS == "" {
+				return nil, fmt.Errorf("supabase URL not configured for JWKS")
+			}
+
+			jwks, err := getSupabaseJWKS(supabaseURLForJWKS)
+			if err != nil {
+				return nil, err
+			}
+
+			kid, _ := token.Header["kid"].(string)
+			for _, jwk := range jwks.Keys {
+				if jwk.Kid == kid || kid == "" {
+					return jwkToECDSAPublicKey(jwk)
+				}
+			}
+			return nil, fmt.Errorf("no matching key found in JWKS")
+
+		case *jwt.SigningMethodHMAC:
+			// HS256 - use shared secret (legacy)
+			return []byte(jwtSecret), nil
+
+		default:
 			return nil, jwt.ErrSignatureInvalid
 		}
-		return []byte(jwtSecret), nil
 	})
 
 	if err != nil {

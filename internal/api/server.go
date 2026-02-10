@@ -291,6 +291,24 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		s.registerManagementRoutes()
 	}
 
+	// Register portal routes if user portal is enabled.
+	if cfg.UserPortal.Enabled {
+		if dbURL := strings.TrimSpace(cfg.UserPortal.DatabaseURL); dbURL != "" {
+			pm, errPortal := InitPortalModule(context.Background(), openPortalDB(dbURL), cfg, "")
+			if errPortal != nil {
+				log.Errorf("portal: failed to initialize full portal module: %v", errPortal)
+				RegisterPortalAuthConfigOnly(engine, &cfg.UserPortal)
+			} else if pm != nil {
+				RegisterPortalRoutes(engine, pm)
+				AppendPortalAccessProvider(accessManager, pm)
+			} else {
+				RegisterPortalAuthConfigOnly(engine, &cfg.UserPortal)
+			}
+		} else {
+			RegisterPortalAuthConfigOnly(engine, &cfg.UserPortal)
+		}
+	}
+
 	if optionState.keepAliveEnabled {
 		s.enableKeepAlive(optionState.keepAliveTimeout, optionState.keepAliveOnTimeout)
 	}

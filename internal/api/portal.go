@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	_ "embed"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/portal"
 	portalaccess "github.com/router-for-me/CLIProxyAPI/v6/internal/access/portal_access"
@@ -73,6 +75,12 @@ func RegisterPortalRoutes(engine *gin.Engine, pm *PortalModule) {
 
 	h := pm.Handlers
 	p := pm.Portal
+
+	// Set Supabase URL for JWKS fetching (needed for ES256 JWT validation)
+	cfg := p.Config()
+	if cfg.SupabaseURL != "" {
+		portalmiddleware.SetSupabaseURL(cfg.SupabaseURL)
+	}
 
 	portalGroup := engine.Group("/v0/portal")
 	{
@@ -150,4 +158,27 @@ func RegisterPortalAuthConfigOnly(engine *gin.Engine, cfg *config.UserPortalConf
 	engine.GET("/portal.html", servePortalHTML)
 
 	log.Info("portal: auth-config-only mode registered at /v0/portal/auth/config")
+}
+
+// openPortalDB opens a PostgreSQL connection for the portal module.
+// Returns nil if the URL is empty or the connection fails.
+func openPortalDB(databaseURL string) *sql.DB {
+	dsn := strings.TrimSpace(databaseURL)
+	if dsn == "" {
+		return nil
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		log.Errorf("portal: failed to open database: %v", err)
+		return nil
+	}
+	db.SetMaxOpenConns(10)
+	db.SetMaxIdleConns(5)
+	if err := db.Ping(); err != nil {
+		log.Errorf("portal: failed to ping database: %v", err)
+		db.Close()
+		return nil
+	}
+	log.Info("portal: database connection established")
+	return db
 }

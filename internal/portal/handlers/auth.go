@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/portal"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/portal/middleware"
+	log "github.com/sirupsen/logrus"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -60,14 +61,17 @@ func (h *PortalHandler) GetAuthConfig(c *gin.Context) {
 // SyncSupabaseUser handles POST /v0/portal/auth/sync.
 // Called by frontend after Supabase login to sync user to our database.
 func (h *PortalHandler) SyncSupabaseUser(c *gin.Context) {
-	// Get user info from JWT (already validated by middleware)
-	userID, _ := c.Get("portal_user_id")
-	email, _ := c.Get("portal_email")
+	// Get user info from JWT (already validated by middleware).
+	// Use portal_supabase_id (the original Supabase UUID) for the upsert,
+	// since portal_user_id may have been resolved to the internal portal UUID.
+	supabaseID := c.GetString("portal_supabase_id")
+	if supabaseID == "" {
+		// Fallback for non-supabase mode or if not set
+		supabaseID = c.GetString("portal_user_id")
+	}
+	emailStr := c.GetString("portal_email")
 
-	userIDStr, _ := userID.(string)
-	emailStr, _ := email.(string)
-
-	if userIDStr == "" {
+	if supabaseID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user"})
 		return
 	}
@@ -89,11 +93,15 @@ func (h *PortalHandler) SyncSupabaseUser(c *gin.Context) {
 	}
 
 	// Upsert user (using Supabase user ID as the identifier)
-	user, err := h.Portal.UpsertBySupabaseID(c.Request.Context(), userIDStr, emailStr, name, avatarURL)
+	user, err := h.Portal.UpsertBySupabaseID(c.Request.Context(), supabaseID, emailStr, name, avatarURL)
 	if err != nil {
+		log.Errorf("portal: sync user failed (supabaseID=%s, email=%s): %v", supabaseID, emailStr, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to sync user"})
 		return
 	}
+
+	// Cache the supabase ID → portal ID mapping for fast middleware lookups.
+	middleware.CacheSupabaseIDMapping(supabaseID, user.ID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"user": user,

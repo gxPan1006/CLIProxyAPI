@@ -114,6 +114,9 @@ type Config struct {
 	// Payload defines default and override rules for provider payload parameters.
 	Payload PayloadConfig `yaml:"payload" json:"payload"`
 
+	// UserPortal configures the user-facing portal for billing, API key management, etc.
+	UserPortal UserPortalConfig `yaml:"user-portal" json:"user-portal"`
+
 	legacyMigrationPending bool `yaml:"-" json:"-"`
 }
 
@@ -269,6 +272,49 @@ type PayloadModelRule struct {
 	Name string `yaml:"name" json:"name"`
 	// Protocol restricts the rule to a specific translator format (e.g., "gemini", "responses").
 	Protocol string `yaml:"protocol" json:"protocol"`
+}
+
+// UserPortalConfig holds configuration for the user-facing billing portal.
+type UserPortalConfig struct {
+	// Enabled toggles the user portal feature.
+	Enabled bool `yaml:"enabled" json:"enabled"`
+
+	// AuthMode specifies the authentication mode: "supabase" or "custom".
+	AuthMode string `yaml:"auth-mode" json:"auth-mode"`
+
+	// SupabaseURL is the Supabase project URL.
+	SupabaseURL string `yaml:"supabase-url" json:"supabase-url"`
+
+	// SupabaseAnonKey is the Supabase anonymous/public key.
+	SupabaseAnonKey string `yaml:"supabase-anon-key" json:"supabase-anon-key"`
+
+	// GoogleClientID is the Google OAuth client ID.
+	GoogleClientID string `yaml:"google-client-id" json:"google-client-id"`
+
+	// GoogleClientSecret is the Google OAuth client secret.
+	GoogleClientSecret string `yaml:"google-client-secret" json:"google-client-secret"`
+
+	// GoogleRedirectURL is the Google OAuth redirect URL.
+	GoogleRedirectURL string `yaml:"google-redirect-url" json:"google-redirect-url"`
+
+	// JWTSecret is the secret used to sign/verify JWT tokens.
+	JWTSecret string `yaml:"jwt-secret" json:"jwt-secret"`
+
+	// StripeSecretKey is the Stripe API secret key for payment processing.
+	StripeSecretKey string `yaml:"stripe-secret-key" json:"stripe-secret-key"`
+
+	// StripeWebhookSecret is the Stripe webhook signing secret.
+	StripeWebhookSecret string `yaml:"stripe-webhook-secret" json:"stripe-webhook-secret"`
+
+	// PortalBaseURL is the base URL of the portal (used for Stripe redirects).
+	PortalBaseURL string `yaml:"portal-base-url" json:"portal-base-url"`
+
+	// TopupAmounts defines the available top-up amounts in cents.
+	TopupAmounts []int `yaml:"topup-amounts" json:"topup-amounts"`
+
+	// DatabaseURL is the PostgreSQL connection string for the portal database.
+	// Example: "postgresql://postgres:password@db.xxx.supabase.co:5432/postgres"
+	DatabaseURL string `yaml:"database-url" json:"database-url"`
 }
 
 // CloakConfig configures request cloaking for non-Claude-Code clients.
